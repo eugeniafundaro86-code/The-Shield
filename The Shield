@@ -1,0 +1,183 @@
+import pyotp
+import secrets
+import hashlib
+from typing import Dict, List, Optional
+
+# ======================================================================
+# 1. SIMULAZIONE DEL DATABASE E DEL MODELLO UTENTE (OOP)
+# ======================================================================
+
+# Simulazione di un "Database" in memoria
+DATABASE: Dict[str, 'User'] = {}
+MANUSCRIPTS: Dict[str, Dict[str, str]] = {}
+
+class User:
+    """Rappresenta un utente con le proprietà essenziali per la sicurezza."""
+    def __init__(self, username: str, password_hash: str, role: str):
+        self.username = username
+        self.password_hash = password_hash  # Hash della password (in produzione usare bcrypt/Argon2)
+        self.role = role                    # Ruolo (Autore, Editore) per RBAC
+        self.is_2fa_enabled = False
+        self.tfa_secret: Optional[str] = None  # Segreto per TOTP (CRITICO: cifrare nel DB)
+
+    def __repr__(self):
+        return f"<User: {self.username} | Role: {self.role} | 2FA: {self.is_2fa_enabled}>"
+
+def register_user(username: str, password: str, role: str) -> bool:
+    """Registra un nuovo utente simulando l'hashing della password."""
+    if username in DATABASE:
+        print(f"ERRORE: Utente {username} già esistente.")
+        return False
+    
+    # In produzione si userebbe bcrypt. Qui usiamo SHA-256 per semplicità.
+    password_hash = hashlib.sha256(password.encode()).hexdigest()
+    new_user = User(username, password_hash, role)
+    DATABASE[username] = new_user
+    print(f"✅ Utente {username} ({role}) registrato con successo. Ora abilita 2FA.")
+    return True
+
+# ======================================================================
+# 2. AUTENTICAZIONE A DUE FATTORI (TOTP)
+# ======================================================================
+
+def setup_2fa(user: User) -> str:
+    """Genera il segreto TOTP e lo salva nel database (concettuale)."""
+    # pyotp.random_base32() è l'equivalente del tfa_secret menzionato
+    secret = pyotp.random_base32()
+    # In produzione, questo segreto dovrebbe essere cifrato a livello di DB (PostgreSQL + Amazon RDS)
+    user.tfa_secret = secret 
+    user.is_2fa_enabled = True
+    
+    # Genera l'URL per il QR Code (da mostrare all'utente in un'app come Google Authenticator)
+    provisioning_url = pyotp.totp.TOTP(secret).provisioning_uri(
+        name=user.username,
+        issuer_name="TheShield_Platform"
+    )
+    return provisioning_url
+
+def verify_2fa(user: User, otp_code: str) -> bool:
+    """Verifica il codice OTP fornito dall'utente."""
+    if not user.is_2fa_enabled or not user.tfa_secret:
+        print("ERRORE: 2FA non abilitato per questo utente.")
+        return False
+        
+    totp = pyotp.TOTP(user.tfa_secret)
+    # Il metodo verify controlla il codice TOTP nel time-window corrente
+    if totp.verify(otp_code):
+        print("✅ Codice OTP verificato con successo.")
+        return True
+    else:
+        print("❌ Codice OTP non valido o scaduto.")
+        return False
+
+# ======================================================================
+# 3. CONTROLLO DEGLI ACCESSI BASATO SUI RUOLI (RBAC)
+# ======================================================================
+
+# Definizione delle policy di accesso (Chi può fare cosa)
+RBAC_POLICIES: Dict[str, List[str]] = {
+    "Autore": ["upload_manuscript", "view_own_manuscripts", "download_own_manuscript"],
+    "Editore": ["view_all_manuscripts", "download_manuscript", "assign_permission"]
+}
+
+def check_permission(user: User, action: str) -> bool:
+    """Verifica se l'utente ha il permesso di eseguire una specifica azione."""
+    if user.role in RBAC_POLICIES and action in RBAC_POLICIES[user.role]:
+        return True
+    return False
+
+# ======================================================================
+# 4. FUNZIONALITÀ CORE (Crittografia Concettuale)
+# ======================================================================
+
+def secure_upload_manuscript(user: User, manuscript_name: str, content: str) -> bool:
+    """Simula l'upload con check di permesso e crittografia at-rest."""
+    if not check_permission(user, "upload_manuscript"):
+        print(f"❌ Accesso negato: {user.username} non ha il permesso di caricare manoscritti.")
+        return False
+
+    # CONCETTUALE: L'elaborato prevede AES-256 su Amazon S3 (tramite SSE-KMS)
+    encrypted_content = f"AES-256_ENCRYPTED({content})" 
+
+    # Associazione del manoscritto all'autore
+    MANUSCRIPTS[manuscript_name] = {
+        "content": encrypted_content,
+        "owner": user.username,
+        "assigned_editor": ""
+    }
+    print(f"✅ Manoscritto '{manuscript_name}' caricato e cifrato con successo. Proprietario: {user.username}.")
+    # QUI ANDREBBE REGISTRATO L'EVENTO NEL 'SISTEMA DI LOGGING IMMUTABILE'
+    return True
+
+def secure_download_manuscript(user: User, manuscript_name: str) -> bool:
+    """Simula il download con check RBAC e crittografia."""
+    if manuscript_name not in MANUSCRIPTS:
+        print(f"❌ Manoscritto '{manuscript_name}' non trovato.")
+        return False
+
+    manuscript = MANUSCRIPTS[manuscript_name]
+
+    # Verifica di accesso RBAC
+    can_download = False
+    if check_permission(user, "download_own_manuscript") and user.username == manuscript["owner"]:
+        can_download = True
+    elif check_permission(user, "download_manuscript") and user.role == "Editore":
+        # L'editore può scaricare se assegnato o se ha permessi di visualizzazione generale
+        can_download = True
+
+    if not can_download:
+        print(f"❌ Accesso negato: {user.username} non ha i permessi per scaricare '{manuscript_name}'.")
+        return False
+    
+    # CONCETTUALE: Simula la decrittazione
+    decrypted_content = manuscript["content"].replace("AES-256_ENCRYPTED(", "").replace(")", "")
+    print(f"✅ Download e decrittazione completati di '{manuscript_name}'. Contenuto: '{decrypted_content}'")
+    # QUI ANDREBBE REGISTRATO L'EVENTO NEL 'SISTEMA DI LOGGING IMMUTABILE'
+    return True
+
+
+# ======================================================================
+# ESEMPIO DI UTILIZZO E FLUSSO DI SICUREZZA
+# ======================================================================
+
+print("\n--- INIZIO SIMULAZIONE 'THE SHIELD' ---")
+
+# 1. Registrazione Utenti (Autore e Editore)
+register_user("marco_autore", "PassSecure123", "Autore")
+register_user("giulia_editore", "AdminPass456", "Editore")
+
+# Recupero degli oggetti User
+autore = DATABASE["marco_autore"]
+editore = DATABASE["giulia_editore"]
+
+print("\n--- FASE 2FA: Abilitazione e Verifica ---")
+
+# 2. Abilitazione 2FA (Obbligatoria)
+provisioning_url = setup_2fa(autore)
+print(f"INFO: URL per configurare 2FA Autore (dovrebbe generare un QR Code): {provisioning_url}")
+
+# Generazione di un codice OTP valido per la demo (normalmente fornito da App utente)
+otp_for_login = pyotp.TOTP(autore.tfa_secret).now()
+print(f"INFO: Codice OTP generato per la verifica: {otp_for_login}")
+
+# 3. Tentativo di Login con 2FA
+is_2fa_ok = verify_2fa(autore, otp_for_login)
+
+if is_2fa_ok:
+    print("\n--- FASE RBAC & OPERAZIONI ---")
+
+    # 4. Operazione Autorizzata (Autore carica il manoscritto)
+    secure_upload_manuscript(autore, "Il Mistero di Crypto", "Contenuto segreto del manoscritto...")
+
+    # 5. Operazione Autorizzata (Editore può scaricare qualsiasi manoscritto)
+    secure_download_manuscript(editore, "Il Mistero di Crypto")
+
+    # 6. Operazione Negata (Autore cerca di accedere a un'azione di Editore)
+    print("\nTentativo di assegnare permessi da parte dell'Autore:")
+    is_editor_action = check_permission(autore, "assign_permission")
+    if is_editor_action:
+        print("ERRORE: Autorizzazione fallita.")
+    else:
+        print(f"✅ Permesso negato correttamente. Autore non può eseguire 'assign_permission'.")
+
+print("\n--- FINE SIMULAZIONE ---")
